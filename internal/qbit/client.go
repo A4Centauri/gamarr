@@ -3,10 +3,13 @@
 package qbit
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -213,24 +216,157 @@ func (c *Client) AddTorrent(torrentURL, title, savePath, category string) bool {
 	return c.AddTorrentOpts(torrentURL, title, savePath, category, false)
 }
 
+// logSafeURL keeps a URL usable in a log line without leaking the API key that
+// Prowlarr puts in the query string of every download link.
+func logSafeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<unparsable>"
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+// resolveSource turns a download URL into something qBittorrent can consume.
+//
+// Prowlarr answers magnet-only indexers (1337x, TorrentDownload, ...) with a 301
+// whose Location is a magnet: URI. qBittorrent's urls= parameter does not follow
+// that redirect: the request is accepted, the torrent is reported as pending, and
+// it is then dropped, so the grab silently never starts. Sonarr handles the same
+// case by following the hops itself and switching to its magnet flow when the
+// redirect target is a magnet, which is what this does.
+//
+// Returns either a magnet URI, or the raw .torrent bytes for a multipart upload,
+// or neither when the source cannot be read.
+func (c *Client) resolveSource(rawURL string) (string, []byte) {
+	if strings.HasPrefix(strings.ToLower(rawURL), "magnet:") {
+		return rawURL, nil
+	}
+	noRedirect := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	current := rawURL
+	for hop := 0; hop < maxSourceHops; hop++ {
+		req, err := http.NewRequest(http.MethodGet, current, nil)
+		if err != nil {
+			return "", nil
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			slog.Warn("torrent source fetch failed", "url", logSafeURL(current), "error", err)
+			return "", nil
+		}
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 && loc != "" {
+			resp.Body.Close()
+			if strings.HasPrefix(strings.ToLower(loc), "magnet:") {
+				// Indexers HTML-escape the ampersands between trackers.
+				slog.Info("torrent source redirected to magnet", "hop", hop+1)
+				return html.UnescapeString(loc), nil
+			}
+			base, err := url.Parse(current)
+			if err != nil {
+				return "", nil
+			}
+			next, err := base.Parse(loc)
+			if err != nil {
+				return "", nil
+			}
+			current = next.String()
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes))
+		resp.Body.Close()
+		if err != nil {
+			return "", nil
+		}
+		// A bencoded .torrent always starts with the dict marker 'd'.
+		if len(body) > 0 && body[0] == 'd' {
+			return "", body
+		}
+		slog.Warn("torrent source was neither a magnet nor a .torrent",
+			"url", logSafeURL(current), "status", resp.StatusCode, "bytes", len(body))
+		return "", nil
+	}
+	slog.Warn("torrent source exceeded redirect limit", "url", logSafeURL(rawURL))
+	return "", nil
+}
+
+const (
+	// maxSourceHops bounds redirect chasing so a redirect loop cannot hang a grab.
+	maxSourceHops = 5
+	// maxSourceBytes caps the .torrent we are willing to hold in memory.
+	maxSourceBytes = 8 << 20
+)
+
+// postAdd sends torrents/add as a form (url or magnet) or as a multipart upload
+// when the .torrent bytes were fetched up front.
+func (c *Client) postAdd(data url.Values, torrentFile []byte) (*http.Response, error) {
+	if torrentFile == nil {
+		return c.postForm("/api/v2/torrents/add", data)
+	}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreateFormFile("torrents", "release.torrent")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(torrentFile); err != nil {
+		return nil, err
+	}
+	for k := range data {
+		if err := w.WriteField(k, data.Get(k)); err != nil {
+			return nil, err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+"/api/v2/torrents/add", &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	c.setAuth(req)
+	return c.client.Do(req)
+}
+
 // AddTorrentOpts adds a torrent. When hold is true no payload downloads until
 // the caller starts it, so file priorities can be set first. A magnet has to run
 // to fetch its metadata - added stopped it reports no files, indefinitely - so it
 // is added running and stops itself once metadata arrives (qBittorrent 4.5+). A
-// .torrent URL already carries its metadata and that stop condition would never
+// .torrent already carries its metadata and that stop condition would never
 // fire, so it is added stopped.
 func (c *Client) AddTorrentOpts(torrentURL, title, savePath, category string, hold bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureAuth()
 
+	source, torrentFile := c.resolveSource(torrentURL)
+	if source == "" && torrentFile == nil {
+		// Could not read the source ourselves: a private tracker, an unreachable
+		// indexer, or a host only the download client can reach. Handing the URL
+		// over unchanged is what happened before this change and still works for
+		// links that really do serve a .torrent.
+		slog.Warn("could not resolve torrent source, passing the URL to qBittorrent unchanged", "title", title)
+		source = torrentURL
+	}
+	sourceKind := "file"
+	if torrentFile == nil {
+		sourceKind = "url"
+	}
+
 	data := url.Values{
-		"urls":     {torrentURL},
 		"savepath": {savePath},
 		"category": {category},
 	}
+	if source != "" {
+		data.Set("urls", source)
+	}
 	if hold {
-		if strings.HasPrefix(strings.ToLower(torrentURL), "magnet:") {
+		if strings.HasPrefix(strings.ToLower(source), "magnet:") {
 			data.Set("stopCondition", "MetadataReceived")
 		} else {
 			// qBittorrent ≤4.x uses paused; ≥5 prefers stopped. Send both.
@@ -238,15 +374,15 @@ func (c *Client) AddTorrentOpts(torrentURL, title, savePath, category string, ho
 			data.Set("stopped", "true")
 		}
 	}
-	resp, err := c.postForm("/api/v2/torrents/add", data)
+	resp, err := c.postAdd(data, torrentFile)
 	if err != nil {
-		slog.Error("qBittorrent add torrent failed", "error", err)
+		slog.Error("qBittorrent add torrent failed", "error", err, "source", sourceKind)
 		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 403 && c.canReauth() {
 		c.login()
-		resp2, err := c.postForm("/api/v2/torrents/add", data)
+		resp2, err := c.postAdd(data, torrentFile)
 		if err != nil {
 			return false
 		}
@@ -254,14 +390,14 @@ func (c *Client) AddTorrentOpts(torrentURL, title, savePath, category string, ho
 		body, _ := io.ReadAll(resp2.Body)
 		ok := addAccepted(resp2.StatusCode, body)
 		if !ok {
-			slog.Warn("qBittorrent add rejected", "status", resp2.StatusCode, "body", logBody(body))
+			slog.Warn("qBittorrent add rejected", "status", resp2.StatusCode, "body", logBody(body), "source", sourceKind)
 		}
 		return ok
 	}
 	body, _ := io.ReadAll(resp.Body)
 	ok := addAccepted(resp.StatusCode, body)
 	if !ok {
-		slog.Warn("qBittorrent add rejected", "status", resp.StatusCode, "body", logBody(body))
+		slog.Warn("qBittorrent add rejected", "status", resp.StatusCode, "body", logBody(body), "source", sourceKind)
 	}
 	return ok
 }
